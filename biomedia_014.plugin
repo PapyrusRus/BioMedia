@@ -1,0 +1,626 @@
+from base_plugin import BasePlugin, MethodHook
+from hook_utils import find_class
+from android_utils import run_on_ui_thread
+from java import jclass, cast
+import re, threading, urllib.request, urllib.parse, time
+from html.parser import HTMLParser
+from ui.settings import Header, Input, Text, Divider
+try:
+    from ui.settings import Switch
+except ImportError:
+    Switch = None
+
+__id__ = 'biomedia'
+__name__ = 'BioMedia'
+__description__ = 'Фотографии из публичных постов Telegram в описании профиля.'
+__author__ = '@Demon_In_Moscow'
+__version__ = '0.14.0'
+TEST_KEY = 'preview_post'
+TEST_URL = 'https://t.me/wallpapers/5882'
+PATTERN = re.compile(r'(?<![\w./@])(?:bm:|(?:https://)?t\.me/)([a-z][a-z0-9_]{3,31})/([1-9][0-9]{0,9})(?![\w/])(?:\?[A-Za-z0-9_=&%+-]+)?', re.I | re.ASCII)
+LIMIT = 4 * 1024 * 1024
+MAX_PIXELS = 16_000_000
+COMPACT_DP = (300, 220)
+RADIUS_DP = 16
+WIDE_KEY = 'wide_photo'
+ROUND_KEY = 'round_photo'
+
+class PostParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.urls = []
+        self.videos = 0
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = attrs.get('class') or ''
+        if tag == 'video':
+            self.videos += 1
+        if not any(x in classes for x in ('tgme_widget_message_photo_wrap', 'tgme_widget_message_video_thumb', 'tgme_widget_message_photo')) and tag != 'video':
+            return
+        style = attrs.get('style') or ''
+        for m in re.finditer(r"url\(\s*['\"]?([^'\"\s)]+)", style, re.I):
+            self.urls.append(m.group(1))
+        for key in ('poster', 'src'):
+            if attrs.get(key):
+                self.urls.append(attrs[key])
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def link(text):
+    m = PATTERN.search(text)
+    if m and int(m[2]) <= 2147483647:
+        return (m[1].lower(), m[2]), m
+    return None, None
+
+
+def units(text):
+    return len(text.encode('utf-16-le', 'surrogatepass')) // 2
+
+
+def replacement(text, match):
+    left, right = text[:match.start()], text[match.end():]
+    before = '\n' if left and not left.endswith('\n') else ''
+    after = '\n' if right and not right.startswith('\n') else ''
+    start = units(left)
+    return start, start + units(match[0]), before + '\ufffc' + after, start + len(before)
+
+
+def fit(bw, bh, width, density, wide=True):
+    if not wide:
+        scale = min(width / bw, COMPACT_DP[0] * density / bw, COMPACT_DP[1] * density / bh)
+        return max(1, int(bw * scale)), max(1, int(bh * scale))
+    # Bound pathological aspect ratios without cropping the image.
+    h = max(1, round(width * bh / bw))
+    limit = min(4 * width, 12000)
+    if h > limit:
+        return max(1, round(limit * bw / bh)), limit
+    return width, h
+
+
+def sample_size(width, height):
+    # Keep typical 720x1280 and 1080x1920 previews at native resolution.
+    sample = 1
+    while max(width, height) > 2400 * sample or width * height > 2_100_000 * sample * sample:
+        sample *= 2
+    return sample
+
+
+def content_width(cell, density):
+    measured = int(cell.getMeasuredWidth() or cell.getWidth())
+    if measured <= 0:
+        return 0
+    # Use the actual StaticLayout width, with 1px spare for text rounding.
+    width = int(read(cell, 'lastMaxWidth') or 0)
+    if 0 < width <= measured:
+        return width - 1
+    return measured - int(48 * density + 1)
+
+
+def rounded_drawable(bitmap, w, h, density):
+    from java import jarray, jfloat
+    radius = min(RADIUS_DP * density, w / 2.0, h / 2.0)
+    radii = jarray(jfloat)([float(radius)] * 8)
+    shape = jclass('android.graphics.drawable.shapes.RoundRectShape')(radii, None, None)
+    drawable = jclass('android.graphics.drawable.ShapeDrawable')(shape)
+    mode = jclass('android.graphics.Shader$TileMode').CLAMP
+    shader = jclass('android.graphics.BitmapShader')(bitmap, mode, mode)
+    matrix = jclass('android.graphics.Matrix')()
+    matrix.setScale(w / bitmap.getWidth(), h / bitmap.getHeight())
+    shader.setLocalMatrix(matrix)
+    paint = drawable.getPaint()
+    paint.setAntiAlias(True)
+    paint.setFilterBitmap(True)
+    paint.setShader(shader)
+    drawable.setBounds(0, 0, w, h)
+    return drawable
+
+
+def field(obj, name):
+    cls = obj.getClass() if obj is not None else None
+    while cls is not None:
+        try:
+            f = cls.getDeclaredField(name)
+            f.setAccessible(True)
+            return f
+        except Exception:
+            cls = cls.getSuperclass()
+    return None
+
+
+def read(obj, name):
+    f = field(obj, name)
+    return f.get(obj) if f is not None else None
+
+
+def inherits(obj, name):
+    cls = obj.getClass()
+    while cls is not None:
+        if str(cls.getName()) == name:
+            return True
+        cls = cls.getSuperclass()
+    return False
+
+
+def identity(obj):
+    return int(jclass('java.lang.System').identityHashCode(obj))
+
+
+def typed(name, obj):
+    return cast(jclass(name), obj)
+
+
+class ProfileHook(MethodHook):
+    def __init__(self, plugin, direct):
+        self.plugin = plugin
+        self.direct = direct
+
+    def after_hooked_method(self, param):
+        try:
+            p = self.plugin
+            if not p.active:
+                return
+            if self.direct:
+                if len(param.args) >= 2 and param.args[1] is not None:
+                    cell = param.thisObject
+                    profile = read(cell, 'parentFragment')
+                    if profile is not None and inherits(profile, 'org.telegram.ui.ProfileActivity'):
+                        p.observe(cell, profile, 'AboutLinkCell')
+            elif len(param.args) >= 2:
+                p.bind(param.thisObject, param.args[0].itemView, int(param.args[1]))
+        except Exception as e:
+            self.plugin.note('Ошибка профиля · ' + str(e))
+
+
+class MeasureHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        p = self.plugin
+        if not p.active or not p.cells:
+            return
+        try:
+            cell = param.thisObject
+            key = identity(cell)
+            entry = p.cells.get(key)
+            if entry is None or entry['original'] is None or entry.get('resizing'):
+                return
+            view = typed('android.view.View', cell)
+            density = float(view.getResources().getDisplayMetrics().density)
+            available = content_width(view, density)
+            if available <= 0 or (available, density) == entry.get('geometry'):
+                return
+            # Never mutate the view hierarchy inside RecyclerView measurement.
+            entry['resizing'] = True
+            def resize():
+                entry['resizing'] = False
+                if not p.active or p.cells.get(key) is not entry:
+                    return
+                try:
+                    if entry['current'] != identity(read(cell, 'stringBuilder')):
+                        return
+                    profile = read(cell, 'parentFragment')
+                    if profile is not None:
+                        p.cells.pop(key, None)
+                        p.restore(entry)
+                        p.observe(cell, profile, 'Новая ширина')
+                except Exception as e:
+                    p.note('Изменение ширины · ' + str(e))
+            run_on_ui_thread(resize, 60)
+        except Exception as e:
+            p.note('Размер профиля · ' + str(e))
+
+
+class BioMedia(BasePlugin):
+    def note(self, message):
+        msg = re.sub(r'https?://\S+', '[URL]', str(message))
+        if not hasattr(self, 'events'):
+            self.events = []
+        if not self.events or self.events[-1] != msg:
+            self.events = (self.events + [msg])[-70:]
+
+    def create_settings(self):
+        appearance = []
+        if Switch is not None:
+            appearance = [
+                Header(text='Внешний вид'),
+                Switch(key=WIDE_KEY, text='На всю ширину', default=True),
+                Switch(key=ROUND_KEY, text='Скруглять углы', default=True),
+                Divider(text='Открой профиль заново после изменения настроек. Если отключить полную ширину, фото будет компактным, как в версии 0.12.')
+            ]
+        return [
+            Header(text='BioMedia 0.14  ·  Фото в профиле'),
+            Text(text='Как добавить фото', create_sub_fragment=self.photo_guide),
+            Divider(text='Опубликуй снимок как фото в публичном канале и вставь ссылку на пост в «О себе». Подпись к фото можно оставить.'),
+            *appearance,
+            Header(text='Проверка загрузки'),
+            Input(key=TEST_KEY, text='Ссылка на пост', default=TEST_URL),
+            Text(text='Проверить ссылку', on_click=self.test_post),
+            Divider(text='Проверка не меняет профиль. Результат смотри в журнале.'),
+            Header(text='Диагностика'),
+            Text(text='Открыть журнал', on_click=self.log_dialog),
+            Text(text='Скопировать журнал', on_click=self.copy_log),
+            Text(text='Очистить журнал', on_click=self.clear_log)
+        ]
+
+    def photo_guide(self, *args):
+        path = TEST_URL.split('t.me/', 1)[1]
+        return [
+            Header(text='Ссылки для «О себе»'),
+            Divider(text=f'{TEST_URL}\nt.me/{path}\nbm:{path}'),
+            Divider(text='Выбери один вариант и подставь имя канала и номер поста. Формат bm: самый короткий. Без BioMedia люди увидят текст ссылки.'),
+            Header(text='Какие фото подойдут'),
+            Divider(text='Подойдёт, например, JPG или PNG, отправленный как фото. Из альбома берётся первое доступное превью. Для GIF и видео возможен только статичный кадр.'),
+            Divider(text='Нужен пост с открытым веб-превью. Закрытые каналы, прямые ссылки на файлы и посты без картинки не подойдут.'),
+            Header(text='Размер и разрешение'),
+            Divider(text=f'Для начала попробуй 1200 × 900 пикселей. Лимиты для превью Telegram — {LIMIT // (1024 * 1024)} МиБ и {MAX_PIXELS // 1_000_000} Мп (например, 4000 × 4000).'),
+            Divider(text='Фото занимает всю ширину описания и сохраняет пропорции. Для очень длинных снимков высота ограничена четырьмя ширинами блока.'),
+            Divider(text=f'Радиус скругления — {RADIUS_DP} dp. В компактном режиме фото занимает до {COMPACT_DP[0]} × {COMPACT_DP[1]} dp.')
+        ]
+
+    def log_text(self):
+        return '\n\n'.join(getattr(self, 'events', [])) or 'Журнал пуст'
+
+    def log_dialog(self, view):
+        try:
+            context = view.getContext()
+            try:
+                from client_utils import get_last_fragment
+                activity = get_last_fragment().getParentActivity()
+                if activity is not None:
+                    context = activity
+            except Exception:
+                pass
+            pad = int(context.getResources().getDisplayMetrics().density * 20)
+            scroll = jclass('android.widget.ScrollView')(context)
+            body = jclass('android.widget.TextView')(context)
+            body.setTypeface(jclass('android.graphics.Typeface').MONOSPACE)
+            body.setTextSize(13.0)
+            body.setTextIsSelectable(True)
+            body.setSingleLine(False)
+            body.setPadding(pad, pad//2, pad, pad)
+            body.setText(self.log_text())
+            scroll.addView(body)
+            dialog = jclass('android.app.AlertDialog$Builder')(context)
+            dialog.setTitle('BioMedia · Журнал')
+            dialog.setView(scroll)
+            dialog.setPositiveButton('Закрыть', None)
+            dialog.show()
+        except Exception as e:
+            self.note('Окно журнала · ' + str(e))
+            jclass('android.widget.Toast').makeText(view.getContext(), 'Нажми «Скопировать журнал»', 0).show()
+
+    def copy_log(self, view):
+        try:
+            manager = view.getContext().getSystemService('clipboard')
+            clip = jclass('android.content.ClipData').newPlainText('BioMedia', self.log_text())
+            typed('android.content.ClipboardManager', manager).setPrimaryClip(clip)
+            jclass('android.widget.Toast').makeText(view.getContext(), 'Журнал скопирован', 0).show()
+        except Exception as e:
+            self.note('Копирование · ' + str(e))
+
+    def clear_log(self, view):
+        self.events = []
+        self.seen = set()
+
+    def test_post(self, view):
+        post, _ = link(str(self.get_setting(TEST_KEY, TEST_URL)))
+        if post and getattr(self, 'active', False):
+            self.note('Ручная проверка загрузки')
+            self.start(post, True)
+        else:
+            self.note('Проверь ссылку и включи плагин')
+
+    def on_plugin_load(self):
+        self.events, self.seen = [], set()
+        self.active, self.generation = True, object()
+        self.cells, self.cache, self.pending, self.failed = {}, {}, set(), {}
+        self.note('BioMedia 0.14 запущен')
+        self.about_cls = find_class('org.telegram.ui.Cells.AboutLinkCell')
+        for cls, method, direct in [
+            (self.about_cls, 'setTextAndValue', True),
+            (find_class('org.telegram.ui.ProfileActivity$ListAdapter'), 'onBindViewHolder', False)
+        ]:
+            try:
+                if cls is None:
+                    raise RuntimeError('класс не найден')
+                self.hook_all_methods(cls, method, ProfileHook(self, direct))
+                self.note('Регистрация · ' + method)
+            except Exception as e:
+                self.note(method + ' · ' + str(e))
+        try:
+            if self.about_cls is not None:
+                self.hook_all_methods(self.about_cls, 'onMeasure', MeasureHook(self))
+        except Exception as e:
+            self.note('Автоподстройка ширины · ' + str(e))
+
+    def on_plugin_unload(self):
+        self.active = False
+        cells = list(self.cells.values())
+        self.cells.clear()
+        self.cache.clear()
+        def cleanup():
+            for entry in cells:
+                try:
+                    self.restore(entry)
+                except Exception:
+                    pass
+        run_on_ui_thread(cleanup)
+
+    def bind(self, adapter, cell, position):
+        if not inherits(cell, 'org.telegram.ui.Cells.AboutLinkCell'):
+            return
+        profile = read(adapter, 'this$0')
+        if profile is None:
+            profile = read(cell, 'parentFragment')
+        if profile is None:
+            self.note('Нет доступа к профилю')
+            return
+        rows = [read(profile, n) for n in ('bioRow', 'userInfoRow')]
+        signature = (position, str(rows[0]), str(rows[1]))
+        if signature not in self.seen:
+            if len(self.seen) > 40:
+                self.seen.clear()
+            self.seen.add(signature)
+            self.note('Строка %s · bio %s · userInfo %s' % signature)
+        if any(r is not None and position == int(r) and position >= 0 for r in rows):
+            self.observe(cell, profile, 'Адаптер')
+
+    def appearance(self):
+        return (self.get_setting(WIDE_KEY, True), self.get_setting(ROUND_KEY, True))
+
+    def observe(self, cell, profile, source):
+        # Only the matching user bio, never the channel's description.
+        key = identity(cell)
+        previous = self.cells.get(key)
+        bio = None
+        for name in ('userInfo', 'currentUserFull'):
+            bio = read(read(profile, name), 'about')
+            if bio is not None:
+                break
+        post, _ = link(str(bio or ''))
+        current = read(cell, 'stringBuilder')
+        if previous is not None:
+            if (previous['post'] == post and previous['ref'].get() is not None
+                    and identity(current) == previous['current']
+                    and str(read(cell, 'oldText')) == previous['old']
+                    and (previous['original'] is None or previous.get('appearance') == self.appearance())):
+                return
+            self.cells.pop(key, None)
+            self.restore(previous)
+            current = read(cell, 'stringBuilder')
+        if not post:
+            self.note('В описании нет ссылки на публичный пост')
+            return
+        if current is None or field(cell, 'lastMaxWidth') is None:
+            self.note('Недоступны stringBuilder или lastMaxWidth')
+            return
+        if link(str(current.toString()))[0] != post:
+            self.note('Текст ячейки отличается от данных профиля')
+            return
+        for k, item in list(self.cells.items()):
+            if item['ref'].get() is None:
+                self.cells.pop(k, None)
+        while len(self.cells) >= 16:
+            self.restore(self.cells.pop(next(iter(self.cells))))
+        entry = dict(ref=jclass('java.lang.ref.WeakReference')(cell), post=post,
+                     old=str(read(cell, 'oldText')), current=identity(current), original=None)
+        self.cells[key] = entry
+        self.note(source + ' · ссылка найдена в описании')
+        if post in self.cache:
+            self.render(key, entry, self.cache[post])
+        else:
+            self.start(post)
+
+    def restore(self, entry):
+        cell = entry['ref'].get()
+        if cell is None or entry['original'] is None:
+            return
+        if identity(read(cell, 'stringBuilder')) == entry['current']:
+            self.swap(cell, entry['original'])
+        entry['original'] = None
+
+    def swap(self, cell, builder):
+        # AboutLinkCell.onMeasure rebuilds StaticLayout when lastMaxWidth changes.
+        view = typed('android.view.View', cell)
+        f = field(cell, 'stringBuilder')
+        width = field(cell, 'lastMaxWidth')
+        old = f.get(cell)
+        try:
+            width.setInt(cell, -1)
+            f.set(cell, builder)
+            view.requestLayout()
+            parent = view.getParent()
+            if parent is not None:
+                parent.requestLayout()
+            view.invalidate()
+        except Exception:
+            f.set(cell, old)
+            raise
+
+    def start(self, post, manual=False):
+        if post in self.pending:
+            return
+        if len(self.pending) >= 3:
+            self.note('Загрузки заняты. Открой профиль повторно.')
+            self.drop_pending_cells(post)
+            return
+        if not manual and self.failed.get(post, 0) > time.monotonic():
+            self.drop_pending_cells(post)
+            return
+        self.pending.add(post)
+        self.note('Запрос превью Telegram')
+        threading.Thread(target=self.worker, args=(post, self.generation), daemon=True).start()
+
+    def drop_pending_cells(self, post):
+        for k, item in list(self.cells.items()):
+            if item['post'] == post and item['original'] is None:
+                self.cells.pop(k, None)
+
+    def worker(self, post, generation):
+        try:
+            result = self.download(post)
+            error = None
+        except Exception as e:
+            result = None
+            error = type(e).__name__ + ' · ' + str(e)
+        def done():
+            if not self.active or self.generation is not generation:
+                return
+            self.pending.discard(post)
+            if error:
+                if len(self.failed) >= 32:
+                    self.failed.clear()
+                self.failed[post] = time.monotonic() + 15
+                self.note('Загрузка · ' + error)
+                self.drop_pending_cells(post)
+                return
+            self.failed.pop(post, None)
+            self.note('Фото декодировано · %d × %d' % (result.getWidth(), result.getHeight()))
+            if len(self.cache) >= 3 and post not in self.cache:
+                self.cache.pop(next(iter(self.cache)))
+            self.cache[post] = result
+            for key, entry in list(self.cells.items()):
+                if entry['post'] == post and entry['original'] is None:
+                    self.render(key, entry, result)
+        run_on_ui_thread(done)
+
+    def get(self, url, limit):
+        req = urllib.request.Request(url, headers={'User-Agent':'Mozilla/5.0'})
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=10) as r:
+            data = r.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError('Response too large')
+            return data
+
+    def download(self, post):
+        page = self.get('https://t.me/' + post[0] + '/' + post[1] + '?embed=1', 512 * 1024).decode('utf-8', 'replace')
+        parser = PostParser()
+        parser.feed(page)
+        url = None
+        for candidate in parser.urls:
+            u = urllib.parse.urlsplit(candidate)
+            host = u.hostname or ''
+            if u.scheme == 'https' and not u.username and not u.password and u.port in (None,443) and (host.endswith('.cdn-telegram.org') or host == 'cdn-telegram.org' or host.endswith('.telesco.pe') or host == 'telesco.pe'):
+                url = candidate
+                break
+        if not url:
+            raise ValueError('Фото не найдено в публичном превью. ' + ('Видео/GIF обнаружено; требуется другой загрузчик.' if parser.videos else 'Проверьте доступность поста в браузере.'))
+        data = self.get(url, LIMIT)
+        from java import jarray, jbyte
+        raw = jarray(jbyte)(data)
+        factory = jclass('android.graphics.BitmapFactory')
+        opts = jclass('android.graphics.BitmapFactory$Options')()
+        opts.inJustDecodeBounds = True
+        factory.decodeByteArray(raw, 0, len(data), opts)
+        if opts.outWidth <= 0 or opts.outHeight <= 0 or opts.outWidth * opts.outHeight > MAX_PIXELS:
+            raise ValueError("Некорректный размер изображения")
+        opts.inJustDecodeBounds = False
+        opts.inSampleSize = sample_size(opts.outWidth, opts.outHeight)
+        bitmap = factory.decodeByteArray(raw, 0, len(data), opts)
+        if bitmap is None:
+            raise ValueError("Не удалось декодировать фото")
+        return bitmap
+
+    def render(self, key, entry, bitmap, retry=0):
+        def apply():
+            if not self.active or self.cells.get(key) is not entry or entry['original'] is not None:
+                return
+            try:
+                raw = entry['ref'].get()
+                if raw is None:
+                    self.cells.pop(key, None)
+                    return
+                cell = typed('android.view.View', raw)
+                original = read(cell, 'stringBuilder')
+                if (identity(original) != entry['current']
+                        or str(read(cell, 'oldText')) != entry['old']):
+                    self.cells.pop(key, None)
+                    self.note('Содержимое ячейки сменилось')
+                    return
+                post, match = link(str(original.toString()))
+                if post != entry['post']:
+                    self.cells.pop(key, None)
+                    return
+                density = float(cell.getResources().getDisplayMetrics().density)
+                available = content_width(cell, density)
+                if available < 1:
+                    if retry < 4:
+                        self.render(key, entry, bitmap, retry + 1)
+                    else:
+                        self.note('Нет ширины ячейки. Открой профиль повторно.')
+                        self.cells.pop(key, None)
+                    return
+                wide, rounded = self.appearance()
+                w, h = fit(bitmap.getWidth(), bitmap.getHeight(), available, density, wide)
+                drawable = None
+                if rounded:
+                    try:
+                        drawable = rounded_drawable(bitmap, w, h, density)
+                    except Exception as e:
+                        self.note('Фото без скругления · ' + str(e))
+                if drawable is None:
+                    drawable = jclass('android.graphics.drawable.BitmapDrawable')(cell.getResources(), bitmap)
+                    drawable.setBounds(0, 0, w, h)
+                span = jclass('android.text.style.ImageSpan')(drawable)
+                # Keep the original URL and Telegram spans in a separate, unchanged builder.
+                new = jclass('android.text.SpannableStringBuilder')(original)
+                a, b, text, i = replacement(str(original.toString()), match)
+                # The photo must not inherit the post URL's click target.
+                # Do not intercept touches or modify Telegram's original bio.
+                clickable = jclass('java.lang.Class').forName('android.text.style.ClickableSpan')
+                for target in new.getSpans(a, b, clickable):
+                    new.removeSpan(target)
+                new.replace(a, b, text)
+                new.setSpan(span, i, i + 1, 33)
+                self.swap(cell, new)
+                entry['original'], entry['current'] = original, identity(new)
+                entry['geometry'] = (available, density)
+                entry['appearance'] = (wide, rounded)
+                self.note('Фото встроено · %d × %d' % (w, h))
+                self.verify(key, entry, h, span, 0)
+            except Exception as e:
+                self.note('Вставка · ' + str(e))
+                self.cells.pop(key, None)
+                self.restore(entry)
+        run_on_ui_thread(apply, (30, 75, 150, 300, 500)[retry])
+
+    def verify(self, key, entry, height, span, attempt):
+        def check():
+            if not self.active or self.cells.get(key) is not entry:
+                return
+            try:
+                raw = entry['ref'].get()
+                if raw is None or entry['current'] != identity(read(raw, 'stringBuilder')):
+                    return
+                view = typed('android.view.View', raw)
+                if not view.isAttachedToWindow():
+                    self.note('Профиль закрыт до проверки')
+                    return
+                layout = read(raw, 'textLayout')
+                pos, line_height = -1, 0
+                if layout is not None:
+                    layout = typed('android.text.Layout', layout)
+                    text = typed('android.text.Spanned', layout.getText())
+                    pos = int(text.getSpanStart(span))
+                    if pos >= 0:
+                        line = int(layout.getLineForOffset(pos))
+                        line_height = int(layout.getLineBottom(line) - layout.getLineTop(line))
+                if pos >= 0 and line_height >= height and view.getHeight() >= height:
+                    self.note('Разметка подтверждена · высота строки %d, ячейки %d' %
+                              (line_height, view.getHeight()))
+                elif attempt == 0:
+                    view.requestLayout()
+                    self.verify(key, entry, height, span, 1)
+                elif pos >= 0 and line_height >= height and read(raw, 'shouldExpand'):
+                    self.note('Описание свёрнуто · нажми «Ещё»')
+                else:
+                    self.note('Недостаточно места · span %d, строка %d, ячейка %d' %
+                              (pos, line_height, view.getHeight()))
+                    self.restore(entry)
+                    self.cells.pop(key, None)
+            except Exception as e:
+                self.note('Проверка разметки · ' + str(e))
+        run_on_ui_thread(check, 350 if not attempt else 850)
